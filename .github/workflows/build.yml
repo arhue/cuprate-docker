@@ -1,0 +1,182 @@
+name: build
+
+# Publishes ghcr.io/<owner>/cuprated:<version> for each Cuprate release (git tag cuprated-<version>),
+# built from Cuprate's own source and Dockerfile. Runs daily and does nothing if the newest
+# release is already published. A published version is never overwritten unless "force" is ticked.
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  push:
+    branches: [main]
+    paths: [.github/workflows/build.yml]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Cuprate version, e.g. 0.1.0-preview (empty = newest release)
+        type: string
+        default: ""
+      force:
+        description: Rebuild and overwrite an existing version
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/cuprated
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write # keep the schedule enabled
+      packages: read
+    outputs:
+      build: ${{ steps.p.outputs.build }}
+      version: ${{ steps.p.outputs.version }}
+      commit: ${{ steps.p.outputs.commit }}
+      latest: ${{ steps.p.outputs.latest }}
+    steps:
+      # GitHub turns off schedules in public repos after 60 days without commits
+      - name: Keep the schedule enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Pick the version
+        id: p
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          newest=$(gh api repos/Cuprate/cuprate/releases/latest --jq .tag_name)
+          tag=${WANT:+cuprated-$WANT}
+          tag=${tag:-$newest}
+          [[ "$tag" =~ ^cuprated-([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?)$ ]] || { echo "::error::unexpected tag $tag"; exit 1; }
+          version=${BASH_REMATCH[1]}
+          commit=$(gh api "repos/Cuprate/cuprate/commits/$tag" --jq .sha)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          build=true
+          if [ "$FORCE" != true ] && docker manifest inspect "$IMAGE:$version" >/dev/null 2>&1; then build=false; fi
+          latest=false
+          if [ "$tag" = "$newest" ]; then latest=true; fi
+          {
+            echo "build=$build"
+            echo "version=$version"
+            echo "commit=$commit"
+            echo "latest=$latest"
+          } >> "$GITHUB_OUTPUT"
+          echo "Cuprate $version ($commit): build=$build" >> "$GITHUB_STEP_SUMMARY"
+
+  image:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out Cuprate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Cuprate/cuprate
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          provenance: false
+          tags: cuprated:test
+
+      # The binary must report the release's commit, and a node must start and answer RPC
+      - name: Smoke test
+        env:
+          COMMIT: ${{ needs.plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          docker run --rm cuprated:test --version | tee version.json
+          [ "$(jq -r .commit version.json)" = "$COMMIT" ]
+          docker run -d --name node --network host cuprated:test --regtest --offline --skip-config-warning
+          ok=false
+          for _ in $(seq 60); do
+            if curl -fsS http://127.0.0.1:18081/get_height | tee height.json | jq -e '.status == "OK"' >/dev/null; then ok=true; break; fi
+            sleep 2
+          done
+          docker logs node 2>&1 | tail -30
+          [ "$ok" = true ] || { echo "::error::the node didn't answer RPC"; exit 1; }
+          cat height.json
+          docker rm -f node
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Same builder, so this pushes the layers tested above
+      - name: Push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ env.IMAGE }}:${{ needs.plan.outputs.version }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.title=cuprated
+            org.opencontainers.image.description=Unofficial image of Cuprate, a Monero node in Rust, built from the unmodified release source
+            org.opencontainers.image.url=https://github.com/Cuprate/cuprate/tree/${{ needs.plan.outputs.commit }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.plan.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.plan.outputs.commit }}
+            org.opencontainers.image.licenses=AGPL-3.0-only AND MIT
+
+  publish:
+    needs: [plan, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the multi-arch tags
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          LATEST: ${{ needs.plan.outputs.latest }}
+        run: |
+          set -euo pipefail
+          tags=(-t "$IMAGE:$VERSION")
+          if [ "$LATEST" = true ]; then tags+=(-t "$IMAGE:latest"); fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          docker buildx imagetools inspect "$IMAGE:$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
