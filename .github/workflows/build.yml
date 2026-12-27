@@ -90,6 +90,7 @@ jobs:
       contents: read
       packages: write
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { arch: amd64, runner: ubuntu-24.04 }
@@ -102,6 +103,14 @@ jobs:
           repository: Cuprate/cuprate
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+
+      # RandomX's ARM code needs __clear_cache from libgcc, which Rust doesn't link on musl
+      - name: Link libgcc on arm64
+        if: matrix.arch == 'arm64'
+        run: |
+          set -euo pipefail
+          sed -i '/^ARG FEATURES=/a ENV RUSTFLAGS="-C link-arg=-lgcc"' Dockerfile
+          grep -q '^ENV RUSTFLAGS=' Dockerfile
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -151,7 +160,7 @@ jobs:
           tags: ${{ env.IMAGE }}:${{ needs.plan.outputs.version }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.title=cuprated
-            org.opencontainers.image.description=Unofficial image of Cuprate, a Monero node in Rust, built from the unmodified release source
+            org.opencontainers.image.description=Unofficial image of Cuprate, a Monero node in Rust, built from the release source
             org.opencontainers.image.url=https://github.com/Cuprate/cuprate/tree/${{ needs.plan.outputs.commit }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.plan.outputs.version }}

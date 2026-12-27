@@ -11,7 +11,7 @@ ghcr.io/arhue/cuprated:0.1.0-preview
 | `<version>` | The Cuprate release `cuprated-<version>`, for `linux/amd64` and `linux/arm64` |
 | `latest` | The newest Cuprate release |
 
-Each image is built from the unmodified source and Dockerfile of the release. A daily job looks for a new release, builds it on native runners for both architectures, checks that the binary reports the release's commit and that a node starts and answers RPC, and only then publishes it. The build has provenance and an SBOM attached.
+Each image is built from the release's own source and Dockerfile, both unmodified except for one linker flag on arm64 (`-lgcc`, which RandomX needs there). A daily job looks for a new release, builds it on native runners for both architectures, checks that the binary reports the release's commit and that a node starts and answers RPC, and only then publishes it. The build has provenance and an SBOM attached.
 
 This isn't made or endorsed by the Cuprate project. If the project publishes its own images ([Cuprate/cuprate#689](https://github.com/Cuprate/cuprate/pull/689)), use those.
 
